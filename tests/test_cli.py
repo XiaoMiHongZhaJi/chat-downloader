@@ -16,8 +16,8 @@ class TestCLI(unittest.TestCase):
     """
 
     def test_cli(self):
-        url = 'https://www.twitch.tv/luoshushu67373'
+        url = 'https://www.twitch.tv/luoshushu0'
         url = 'https://www.youtube.com/watch?v=kgx4WGK0oNU'
-        url = 'https://www.twitch.tv/thebs_chen'
-        args = [url, '--output', 'test.json', '--proxy', 'http://192.168.100.30:7890']
+        url = 'https://www.twitch.tv/kyo1984123'
+        args = [url, '--print', '--database', 'sqlite:///./chat_data.db', '--proxy', 'http://192.168.10.255:7890']
         main(args)

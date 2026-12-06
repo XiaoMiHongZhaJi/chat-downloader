@@ -3,7 +3,6 @@ import argparse
 import re
 from docstring_parser import parse as doc_parse
 
-
 from .chat_downloader import (
     ChatDownloader,
     run
@@ -34,7 +33,7 @@ def str2bool(value):
     if isinstance(value, bool):
         return value
     value = value.lower()
-    if value in ('true', 'yes',  't', 'y', '1', 'enable'):
+    if value in ('true', 'yes', 't', 'y', '1', 'enable'):
         return True
     elif value in ('false', 'no', 'f', 'n', '0', 'disable'):
         return False
@@ -43,8 +42,23 @@ def str2bool(value):
             f'Boolean value expected: {value} is not a boolean')
 
 
-def main(cli_args=None):
+# 默认输出文件名（未传 --output 时）：
+#   YouTube 已结束：2026-12-01_dQw4w9WgXcQ.json
+#   YouTube 直播中：2026-12-05_jfKfPfyJRdk_living.json
+#   Twitch：2026-12-05_streamer_id_twitch.json
+#   若想手动关闭文件输出，可传 --output ""。
+# 数据库连接 URL 示例（传入 --database 时才会连接并自动建库建表）：
+#   PostgreSQL（需 psycopg2 / psycopg2-binary）：
+#       --database "postgresql://root:root@localhost:5432/yt_live_chat_analyse"
+#   MySQL（需 pymysql 或 mysql-connector-python）：
+#       --database "mysql://root:123456@localhost:3306/yt_live_chat_analyse"
+#   SQLite（Python 内置 sqlite3，无需额外依赖）：
+#       --database "sqlite:///./chat_data.db"
+# 打印控制：
+#   直播已结束：默认不打印终端日志，仅写 JSON（和数据库），加 --print 可强制打印。
+#   正在直播：默认打印，加 --noprint 可强制不打印。
 
+def main(cli_args=None):
     parser = argparse.ArgumentParser(
         description=__summary__,
         # formatter_class=argparse.RawTextHelpFormatter,
@@ -72,8 +86,10 @@ def main(cli_args=None):
 
     def add_param(param_type, group, *keys, **kwargs):
         info = get_chat_info if param_type == 'chat' else get_init_info
+        defaults = get_default_args(ChatDownloader.get_chat if param_type == 'chat' else ChatDownloader.__init__)
         key = keys[0].lstrip('-')
-        group.add_argument(*keys, **info[key], **kwargs)
+        param_info = info.get(key, {'help': '', 'default': defaults.get(key)})
+        group.add_argument(*keys, **param_info, **kwargs)
 
     def add_chat_param(group, *keys, **kwargs):
         add_param('chat', group, *keys, **kwargs)
@@ -87,8 +103,16 @@ def main(cli_args=None):
 
     add_chat_param(time_group, '--start_time', '-s')
     add_chat_param(time_group, '--end_time', '-e')
-    add_chat_param(time_group, '--live_date')
-    add_chat_param(time_group, '--database')
+
+    # 数据库与日期参数
+    parser.add_argument('--live_date', default=None, help='直播日期（如 2026-12-05），不传则已结束直播取开播日期，否则取当前日期')
+    parser.add_argument('--database', '--db', dest='database', default=None,
+                        help='数据库连接 URL（支持 postgresql://、mysql://、sqlite:///）')
+
+    # 控制终端是否打印格式化聊天消息
+    print_group = parser.add_mutually_exclusive_group()
+    print_group.add_argument('--print', dest='print', action='store_true', default=False, help='无论任何情况都打印格式化消息')
+    print_group.add_argument('--noprint', dest='noprint', action='store_true', default=False, help='无论任何情况都不打印格式化消息')
 
     # Specify message types/groups
     type_group = parser.add_argument_group('Message Type Arguments')

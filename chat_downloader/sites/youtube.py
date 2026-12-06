@@ -1467,127 +1467,99 @@ class YouTubeChatDownloader(BaseChatDownloader):
         return self._parse_video_data(video_id, params)[0]
 
     def _parse_video_data(self, video_id, params=None, video_type='video'):
+        """解析 YouTube 视频/直播/切片页面的元数据与聊天 continuation 信息"""
         details = {}
-
-        if video_type == 'clip':
-            original_url = self._YT_CLIP_TEMPLATE.format(video_id)
-        else:  # video_type == 'video'
-            original_url = self._YT_VIDEO_TEMPLATE.format(video_id)
-
-        yt_initial_data, ytcfg, player_response_info = self._get_initial_info(
-            original_url, params)
+        original_url = self._YT_CLIP_TEMPLATE.format(video_id) if video_type == 'clip' else self._YT_VIDEO_TEMPLATE.format(video_id)
+        yt_initial_data, ytcfg, player_response_info = self._get_initial_info(original_url, params)
 
         if not player_response_info:
             log('debug', yt_initial_data)
-            log('warning', f'Unable to parse player response, proceeding with caution')
+            log('warning', '无法解析 player_response，继续尝试执行')
 
         streaming_data = player_response_info.get('streamingData') or {}
-        first_format = multi_get(streaming_data, 'adaptiveFormats', 0) or multi_get(
-            streaming_data, 'formats', 0) or {}
+        first_format = multi_get(streaming_data, 'adaptiveFormats', 0) or multi_get(streaming_data, 'formats', 0) or {}
 
-        # Live streaming details
-        player_renderer = multi_get(
-            player_response_info, 'microformat', 'playerMicroformatRenderer') or {}
+        # 直播详情
+        player_renderer = multi_get(player_response_info, 'microformat', 'playerMicroformatRenderer') or {}
         live_details = player_renderer.get('liveBroadcastDetails') or {}
 
-        # Video info
+        # 视频基础信息
         video_details = player_response_info.get('videoDetails') or {}
         details['title'] = video_details.get('title')
         details['author'] = video_details.get('author')
         details['author_id'] = video_details.get('channelId')
         details['original_video_id'] = video_details.get('videoId')
 
-        # Clip info
+        # 切片信息
         clip_details = player_response_info.get('clipConfig')
         if clip_details:
-            details['clip_start_time'] = (float_or_none(
-                clip_details.get('startTimeMs', 0)) / 1e3)
-            details['clip_end_time'] = (float_or_none(
-                clip_details.get('endTimeMs', 0)) / 1e3)
+            details['clip_start_time'] = float_or_none(clip_details.get('startTimeMs', 0)) / 1e3
+            details['clip_end_time'] = float_or_none(clip_details.get('endTimeMs', 0)) / 1e3
             details['video_type'] = 'clip'
-
         elif not video_details.get('isLiveContent'):
             details['video_type'] = 'premiere'
-
         else:
             details['video_type'] = 'video'
 
         start_timestamp = live_details.get('startTimestamp')
         end_timestamp = live_details.get('endTimestamp')
-        details['start_time'] = parse_iso8601(
-            start_timestamp) if start_timestamp else None
-        details['end_time'] = parse_iso8601(
-            end_timestamp) if end_timestamp else None
-
-        details['duration'] = (float_or_none(first_format.get('approxDurationMs', 0)) / 1e3) or float_or_none(
-            video_details.get('lengthSeconds')) or float_or_none(player_renderer.get('lengthSeconds'))
-
+        details['start_time'] = parse_iso8601(start_timestamp) if start_timestamp else None
+        details['end_time'] = parse_iso8601(end_timestamp) if end_timestamp else None
+        details['duration'] = (
+            float_or_none(first_format.get('approxDurationMs', 0)) / 1e3
+            or float_or_none(video_details.get('lengthSeconds'))
+            or float_or_none(player_renderer.get('lengthSeconds'))
+        )
         if not details['duration'] and details['start_time'] and details['end_time']:
-            details['duration'] = (
-                                      details['end_time'] - details['start_time'])/1e6
+            details['duration'] = (details['end_time'] - details['start_time']) / 1e6
 
-        # Parse continuation info
-        sub_menu_items = multi_get(yt_initial_data, 'contents', 'twoColumnWatchNextResults', 'conversationBar', 'liveChatRenderer',
-                                   'header', 'liveChatHeaderRenderer', 'viewSelector', 'sortFilterSubMenuRenderer', 'subMenuItems') or {}
+        # 解析聊天窗口切换菜单中的 continuation 参数
+        sub_menu_items = multi_get(yt_initial_data, 'contents', 'twoColumnWatchNextResults', 'conversationBar', 'liveChatRenderer', 'header', 'liveChatHeaderRenderer', 'viewSelector', 'sortFilterSubMenuRenderer', 'subMenuItems') or {}
         details['continuation_info'] = {
-            #x['title']: x['continuation']['reloadContinuationData']['continuation']
-            x['title']: yt_initial_data['contents']['twoColumnWatchNextResults']['conversationBar']['liveChatRenderer'][
-                'continuations'][0]['reloadContinuationData']['continuation']
-                        for x in sub_menu_items
+            x['title']: yt_initial_data['contents']['twoColumnWatchNextResults']['conversationBar']['liveChatRenderer']['continuations'][0]['reloadContinuationData']['continuation']
+            for x in sub_menu_items
         }
 
-        # live, upcoming or past
+        # 判断直播状态：live（直播中）、upcoming（待播）、past（已结束）
         if video_details.get('isLive') or live_details.get('isLiveNow'):
             details['status'] = 'live'
-
         elif video_details.get('isUpcoming'):
             details['status'] = 'upcoming'
-
         else:
             details['status'] = 'past'
 
         return details, player_response_info, yt_initial_data, ytcfg
 
     def _get_initial_video_info(self, video_id, params=None, video_type='video'):
-        """ Get initial YouTube video information. """
+        """获取初始 YouTube 视频信息并校验播放/聊天可用状态"""
+        details, player_response_info, yt_initial_data, ytcfg = self._parse_video_data(video_id, params, video_type)
 
-        details, player_response_info, yt_initial_data, ytcfg = self._parse_video_data(
-            video_id, params, video_type)
-
-        # Error checking
+        # 未获取到 continuation 时进行错误状态检查
         if not details['continuation_info']:
-            # Only raise an error if there is no continuation info. Sometimes you
-            # are able to view chat, but not the video (e.g. for very long livestreams)
-            playability_status = player_response_info.get(
-                'playabilityStatus') or {}
+            # 仅在没有 continuation 信息时报错，部分超长直播虽无法播放视频但仍可查看聊天
+            playability_status = player_response_info.get('playabilityStatus') or {}
             error_screen = playability_status.get('errorScreen')
-            if error_screen:  # There is a error screen visible
-                error_reasons = {
-                    'reason': '',
-                    'subreason': '',
-                }
+            if error_screen:
+                error_reasons = {'reason': '', 'subreason': ''}
                 error_info = try_get_first_value(error_screen)
-
                 for error_reason in error_reasons:
                     text = error_info.get(error_reason) or {}
-
-                    error_reasons[error_reason] = text.get('simpleText') or self._parse_runs(
-                        text, False)['message'] or error_info.pop(
-                        'itemTitle', '') or error_info.pop(
-                        'offerDescription', '') or playability_status.get(error_reason) or ''
+                    error_reasons[error_reason] = (
+                        text.get('simpleText')
+                        or self._parse_runs(text, False)['message']
+                        or error_info.pop('itemTitle', '')
+                        or error_info.pop('offerDescription', '')
+                        or playability_status.get(error_reason)
+                        or ''
+                    )
 
                 error_message = ''
-                for error_reason in error_reasons:
-                    if error_reasons[error_reason]:
-                        if isinstance(error_reasons[error_reason], str):
-                            error_message += f" {error_reasons[error_reason].rstrip('.')}."
-                        else:
-                            error_message += str(error_reasons[error_reason])
-
+                for reason in error_reasons.values():
+                    if reason:
+                        error_message += f" {reason.rstrip('.')}." if isinstance(reason, str) else str(reason)
                 error_message = error_message.strip()
 
                 status = playability_status.get('status')
-
                 if status == 'ERROR':
                     raise VideoUnavailable(error_message)
                 elif status == 'LOGIN_REQUIRED':
@@ -1597,32 +1569,23 @@ class YouTubeChatDownloader(BaseChatDownloader):
                 elif status == 'LIVE_STREAM_OFFLINE':
                     raise ChatDisabled(error_message)
                 else:
-                    log('debug',
-                        f'Unknown playability status: {status}. {playability_status}')
-                    error_message = f'{status}: {error_message}'
-                    raise VideoUnavailable(error_message)
+                    log('debug', f'未知的播放状态: {status}. {playability_status}')
+                    raise VideoUnavailable(f'{status}: {error_message}')
 
-            # Check for pop up
-            popup_info = multi_get(yt_initial_data, 'onResponseReceivedActions',
-                                   0, 'openPopupAction', 'popup', 'confirmDialogRenderer')
+            # 检查页面弹窗提示
+            popup_info = multi_get(yt_initial_data, 'onResponseReceivedActions', 0, 'openPopupAction', 'popup', 'confirmDialogRenderer')
             if popup_info:
                 error_message = multi_get(popup_info, 'title', 'simpleText')
                 dialog_messages = multi_get(popup_info, 'dialogMessages') or []
-                error_message += '. ' + \
-                                 ' '.join(map(lambda x: x.get('simpleText'), dialog_messages))
+                error_message += '. ' + ' '.join(map(lambda x: x.get('simpleText'), dialog_messages))
                 raise VideoUnavailable(error_message)
             elif not yt_initial_data.get('contents'):
-                log('debug', f'Initial YouTube data: {yt_initial_data}')
-                raise VideoUnavailable(
-                    'Unable to find initial video contents.')
+                log('debug', f'初始 YouTube 数据: {yt_initial_data}')
+                raise VideoUnavailable('无法找到视频初始内容。')
             else:
-                # Video exists, but you cannot view chat for some reason
-                error_runs = multi_get(yt_initial_data, 'contents', 'twoColumnWatchNextResults', 'conversationBar',
-                                       'conversationBarRenderer', 'availabilityMessage', 'messageRenderer', 'text')
-                error_message = self._parse_runs(error_runs, False)[
-                    'message'] if error_runs else 'Video does not have a chat replay.'
-
-                # Live chat replay was turned off for this video. -> NoChatReplay
+                # 视频存在但无法获取聊天记录（关闭聊天或无回放）
+                error_runs = multi_get(yt_initial_data, 'contents', 'twoColumnWatchNextResults', 'conversationBar', 'conversationBarRenderer', 'availabilityMessage', 'messageRenderer', 'text')
+                error_message = self._parse_runs(error_runs, False)['message'] if error_runs else '视频没有聊天回放。'
                 if 'disabled' in error_message:
                     raise ChatDisabled(error_message)
                 else:

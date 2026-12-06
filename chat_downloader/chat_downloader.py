@@ -1,332 +1,243 @@
-"""Main module."""
+"""chat_downloader 主模块"""
+import re
 import sys
 import itertools
 import time
-import psycopg2
-
 from urllib.parse import urlparse
+from requests.exceptions import RequestException, ConnectionError
 
 from .metadata import __version__
-
-from .sites.common import (
-    SiteDefault,
-    BaseChatDownloader
-)
+from .sites.common import SiteDefault, BaseChatDownloader
 from .sites import get_all_sites
-
 from .formatting.format import ItemFormatter
-from .utils.core import (
-    get_default_args,
-    update_dict_without_overwrite
-)
-
+from .utils.core import get_default_args, update_dict_without_overwrite
 from .utils.timed_utils import TimedGenerator
-
-from .debugging import (
-    log,
-    set_testing_mode,
-    TestingModes,
-    TestingException
-)
-
+from .debugging import log, set_testing_mode, TestingModes, TestingException
 from .output.continuous_write import ContinuousWriter
+from .database import DatabaseManager
+from .errors import URLNotProvided, SiteNotSupported, InvalidURL, ChatDownloaderError, ChatGeneratorError, ParsingError
 
-from requests.exceptions import (
-    RequestException,
-    ConnectionError
-)
 
-from .errors import (
-    URLNotProvided,
-    SiteNotSupported,
-    InvalidURL,
-    ChatDownloaderError,
-    ChatGeneratorError,
-    ParsingError
-)
+def _is_stream_ended(chat):
+    """判断直播是否已结束"""
+    status = getattr(chat, 'status', None)
+    is_live = getattr(chat, 'is_live', None)
+    return status == 'past' or (is_live is False and status != 'upcoming')
+
+
+def _resolve_live_date(chat, live_date=None):
+    """获取直播日期：传入则直接使用；未传入且直播已结束则取开播日期，否则取当前日期"""
+    if live_date:
+        return live_date
+    start_time = getattr(chat, 'start_time', None)
+    if _is_stream_ended(chat) and start_time:
+        ts = start_time / 1e6 if start_time > 1e12 else start_time
+        return time.strftime('%Y-%m-%d', time.localtime(ts))
+    return time.strftime('%Y-%m-%d', time.localtime(time.time()))
+
+
+def _build_default_output(chat, site_object, live_date):
+    """生成默认的 JSON 输出文件名"""
+    site_name = (getattr(site_object, '_NAME', '') or '').lower()
+    chat_id = getattr(chat, 'id', None) or getattr(chat, 'original_video_id', '') or 'chat'
+    if 'youtube' in site_name:
+        return f'{live_date}_{chat_id}.json' if _is_stream_ended(chat) else f'{live_date}_{chat_id}_living.json'
+    if 'twitch' in site_name:
+        return f'{live_date}_{chat_id}_twitch.json'
+    return f'{live_date}_{chat_id}.json'
+
+
+def _format_seconds(seconds):
+    """将秒数格式化为 HH:MM:SS"""
+    if seconds is None:
+        return '--:--:--'
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f'{h:02d}:{m:02d}:{sec:02d}'
+
+
+def _render_progress(count, start_ts, time_in_seconds=None, duration=None, finished=False):
+    """生成底部进度条文本"""
+    elapsed = max(time.time() - start_ts, 0.001)
+    speed = count / elapsed
+    if duration and duration > 0 and (time_in_seconds is not None or finished):
+        pct = 100.0 if finished else min(max(time_in_seconds / duration * 100, 0.0), 100.0)
+        filled = int(20 * pct // 100)
+        bar = '=' * filled + '-' * (20 - filled)
+        cur_str = _format_seconds(duration if finished else time_in_seconds)
+        dur_str = _format_seconds(duration)
+        return f'[{bar}] {pct:5.1f}% | {count}条 | {cur_str}/{dur_str} | {speed:.0f}条/s'
+    cur_str = _format_seconds(time_in_seconds) if time_in_seconds is not None else '--:--:--'
+    status = '已完成' if finished else '下载中'
+    return f'{status} | {count}条 | {cur_str} | {speed:.0f}条/s'
 
 
 class ChatDownloader:
-    """Class used to create sessions and download chats."""
+    """用于创建会话并下载聊天消息的核心类"""
 
-    def __init__(self,
-                 headers=None,
-                 cookies=None,
-                 proxy=None,
-                 ):
-        """Initialise a new session for making requests. Parameters are saved
-        and are sent to the relevant constructor when creating a new session.
+    def __init__(self, headers=None, cookies=None, proxy=None):
+        """初始化请求会话参数
 
-        :param headers: Headers to use for subsequent requests, defaults to None
-        :type headers: dict, optional
-        :param cookies: Path of cookies files, defaults to None
-        :type cookies: str, optional
-        :param proxy: Use the specified HTTP/HTTPS/SOCKS proxy. To enable SOCKS
-            proxy, specify a proper scheme. For example socks5://127.0.0.1:1080/.
-            Pass in an empty string (--proxy "") for direct connection. Defaults
-            to None
-        :type proxy: str, optional
+        :param headers: 后续请求使用的请求头，默认为 None
+        :param cookies: Cookies 文件路径，默认为 None
+        :param proxy: 代理地址（支持 HTTP/HTTPS/SOCKS），传入空字符串表示直连，默认为 None
         """
-
         self.init_params = locals()
         self.init_params.pop('self')
-
         log('debug', f'Python version: {sys.version}')
         log('debug', f'Program version: {__version__}')
         log('debug', f'Initialisation parameters: {self.init_params}')
-
-        # Track sessions using a dictionary (allows for reusing)
         self.sessions = {}
 
-    def get_chat(self, url=None,
-                 start_time=None,
-                 end_time=None,
-                 max_attempts=15,
-                 retry_timeout=None,
-                 interruptible_retry=True,
-                 timeout=None,
-                 inactivity_timeout=None,
-                 max_messages=None,
+    def get_chat(self, url=None, start_time=None, end_time=None, max_attempts=15,
+                 retry_timeout=None, interruptible_retry=True, timeout=None,
+                 inactivity_timeout=None, max_messages=None,
+                 message_groups=SiteDefault('message_groups'), message_types=None,
+                 # 输出相关参数
+                 output=None, overwrite=None, sort_keys=True, indent=4,
+                 live_date=None, database=None,
+                 # 格式化参数
+                 format=SiteDefault('format'), format_file=None,
+                 # YouTube 参数
+                 chat_type='live', ignore=None,
+                 # Twitch 参数
+                 message_receive_timeout=1, buffer_size=4096):
+        """根据 URL 获取直播、录播或切片的聊天生成器对象
 
-                 message_groups=SiteDefault('message_groups'),
-                 message_types=None,
-
-                 # Output
-                 output=None,
-                 overwrite=True,
-                 sort_keys=True,
-                 indent=4,
-                 live_date=None,
-                 database=None,
-
-                 # Formatting
-                 format=SiteDefault('format'),
-                 format_file=None,
-
-                 # YouTube
-                 chat_type='live',
-                 ignore=None,
-
-                 # Twitch
-                 message_receive_timeout=1,
-                 buffer_size=4096
-                 ):
-        """Used to get chat messages from a livestream, video, clip or past broadcast.
-
-        :param url: The URL of the livestream, video, clip or past broadcast,
-            defaults to None
-        :type url: str, optional
-        :param start_time: Start time in seconds or hh:mm:ss, defaults
-            to None (as early as possible)
-        :type start_time: float, optional
-        :param end_time: End time in seconds or hh:mm:ss, defaults to
-            None (until the end)
-        :type end_time: float, optional
-        :param max_attempts: Maximum number of attempts to retrieve chat
-            messages, defaults to 15
-        :type max_attempts: int, optional
-        :param retry_timeout: Number of seconds to wait before retrying. Setting
-            this to a negative number will wait for user input. Default is None
-            (use exponential backoff, i.e. immediate, 1s, 2s, 4s, 8s, ...)
-        :type retry_timeout: float, optional
-        :param interruptible_retry: Have the option to skip waiting and
-            immediately retry. Defaults to True
-        :type interruptible_retry: bool, optional
-        :param timeout: Stop retrieving chat after a certain duration
-            (in seconds), defaults to None
-        :type timeout: float, optional
-        :param inactivity_timeout: Stop getting messages after not receiving
-            anything for a certain duration (in seconds), defaults to None
-        :type inactivity_timeout: float, optional
-        :param max_messages: Maximum number of messages to retrieve, defaults
-            to None (unlimited)
-        :type max_messages: int, optional
-        :param message_groups: List of messages groups (a predefined,
-            site-specific collection of message types) to include
-        :type message_groups: SiteDefault, optional
-        :param message_types: List of messages types to include, defaults to None
-        :type message_types: list, optional
-        :param output: Path of the output file, defaults to None (print to
-            standard output)
-        :type output: str, optional
-        :param live_date: date of live
-        :type live_date: str, optional
-        :param database: database to save
-        :type database: str, optional
-        :param overwrite: If True, overwrite output file. Otherwise, append
-            to the end of the file. Defaults to True. In both cases, the file
-            (and directories) is created if it does not exist.
-        :type overwrite: bool, optional
-        :param sort_keys: Sort keys when outputting to a file, defaults to True
-        :type sort_keys: bool, optional
-        :param indent: Number of spaces to indent JSON objects by. If
-            nonnumerical input is provided, this will be used to indent
-            the objects. Defaults to 4
-        :type indent: Union[int, str], optional
-        :param format: Specify how messages should be formatted for printing,
-            defaults to the site's default value
-        :type format: SiteDefault, optional
-        :param format_file: Specify the path of the format file to choose
-            formats from, defaults to None
-        :type format_file: str, optional
-        :param chat_type: Specify chat type, defaults to 'live'
-        :type chat_type: str, optional
-        :param ignore: Ignore a list of video ids, defaults to None
-        :type ignore: list, optional
-        :param message_receive_timeout: Time before requesting for new messages,
-            defaults to 0.1
-        :type message_receive_timeout: float, optional
-        :param buffer_size: Specify a buffer size for retrieving messages,
-            defaults to 4096
-        :type buffer_size: int, optional
-        :raises URLNotProvided: if no URL is provided
-        :raises ChatGeneratorError: if no valid generator can be found for a site
-        :raises SiteNotSupported: if no matching site can be found
-        :raises InvalidURL: if the URL provided is not valid
-        :return: The appropriate Chat object, given these parameters
-        :rtype: Chat
+        :param url: 直播、录播或切片的 URL，默认为 None
+        :param start_time: 开始时间（秒或 hh:mm:ss），默认从头开始
+        :param end_time: 结束时间（秒或 hh:mm:ss），默认到结束为止
+        :param max_attempts: 获取聊天消息的最大重试次数，默认 15
+        :param retry_timeout: 重试等待秒数，负数表示等待用户输入，默认指数退避
+        :param interruptible_retry: 是否允许跳过等待立即重试，默认 True
+        :param timeout: 运行超时时间（秒），默认不限制
+        :param inactivity_timeout: 无新消息超时时间（秒），默认不限制
+        :param max_messages: 最大获取消息条数，默认不限制
+        :param message_groups: 要包含的消息组列表（站点预设分组）
+        :param message_types: 要包含的消息类型列表，默认 None
+        :param output: 输出文件路径，默认按规则自动生成 JSON 文件
+        :param overwrite: 是否覆盖已有输出文件（False 为追加），默认 None
+        :param sort_keys: 输出 JSON 时是否按键排序，默认 True
+        :param indent: JSON 缩进空格数，默认 4
+        :param live_date: 直播日期（YYYY-MM-DD），默认自动获取
+        :param database: 数据库连接 URL，默认 None
+        :param format: 控制台输出格式化模板名，默认使用站点预设
+        :param format_file: 自定义格式化模板文件路径，默认 None
+        :param chat_type: YouTube 聊天类型（live 或 top），默认 live
+        :param ignore: 要忽略的视频 ID 列表，默认 None
+        :param message_receive_timeout: Twitch 请求新消息的间隔秒数，默认 1
+        :param buffer_size: Twitch 接收消息的缓冲区大小，默认 4096
+        :return: 对应的 Chat 对象
         """
-
-        # TODO params to add
-        # If True, program will not sleep when a timeout instruction is given
-        # force_no_timeout=False,
-        # :param force_no_timeout: Force no timeout between subsequent requests
-        #  force_encoding=None, # use default
-
         if not url:
-            raise URLNotProvided('No URL provided.')
+            raise URLNotProvided('未提供 URL。')
+
+        raw_url = url.strip()
+        parsed_raw = urlparse(raw_url)
+        auto_completed = False
+        # 非完整网址且无域名/路径分隔符时，按格式自动补全为 YouTube 或 Twitch 地址
+        if not parsed_raw.scheme and not parsed_raw.netloc and not raw_url.startswith('//'):
+            if '.' in raw_url or '/' in raw_url:
+                url = f'https://{raw_url}'
+            elif re.fullmatch(r'[A-Za-z0-9_-]{11}', raw_url):
+                # 11位字母/数字/下划线（兼容YouTube ID中的连字符-），识别为 YouTube 视频 ID
+                url = f'https://www.youtube.com/watch?v={raw_url}'
+            else:
+                # 否则作为 Twitch 主播 ID 尝试补全
+                url = f'https://www.twitch.tv/{raw_url}'
+            auto_completed = True
 
         original_params = locals()
         original_params.pop('self')
+        original_params.pop('raw_url')
+        original_params.pop('parsed_raw')
+        original_params.pop('auto_completed')
 
-        # loop through all websites and
-        # get corresponding website parser
-        # based on matching url with predefined regex
         for site in get_all_sites():
             match_info = site.matches(url)
-            if match_info:  # match found
-
+            if match_info:
                 function_name, match = match_info
-
-                # Create new session
                 self.create_session(site)
                 site_object = self.sessions[site.__name__]
 
-                # Parse site-defaults
-                params = {}
-                for k, v in original_params.items():
-                    params[k] = site_object.get_site_value(v)
-
+                params = {k: site_object.get_site_value(v) for k, v in original_params.items()}
                 log('info', f'Site: {site_object._NAME}')
                 log('debug', f'Program parameters: {params}')
 
-                get_chat = getattr(site_object, function_name, None)
-                if not get_chat:
-                    raise NotImplementedError(
-                        f'{function_name} has not been implemented in {site.__name__}.')
+                get_chat_fn = getattr(site_object, function_name, None)
+                if not get_chat_fn:
+                    raise NotImplementedError(f'{site.__name__} 未实现 {function_name} 方法。')
 
-                chat = get_chat(match, params)
-                log('debug',
-                    f'Match found: "{match}". Running "{function_name}" function in "{site.__name__}".')
-
+                chat = get_chat_fn(match, params)
+                log('debug', f'匹配成功: "{match}"，执行 "{site.__name__}.{function_name}"。')
                 if chat is None:
-                    raise ChatGeneratorError(
-                        f'No valid generator found in {site.__name__} for url "{url}"')
+                    raise ChatGeneratorError(f'无法在 {site.__name__} 中为 "{url}" 创建有效的聊天生成器')
 
                 if isinstance(params['max_messages'], int):
-                    chat.chat = itertools.islice(
-                        chat.chat, params['max_messages'])
-                else:
-                    pass  # TODO throw error
+                    chat.chat = itertools.islice(chat.chat, params['max_messages'])
 
                 if params['timeout'] is not None or params['inactivity_timeout'] is not None:
-                    # Generator requires timing functionality
-
-                    chat.chat = TimedGenerator(
-                        chat.chat, params['timeout'], params['inactivity_timeout'])
-
+                    chat.chat = TimedGenerator(chat.chat, params['timeout'], params['inactivity_timeout'])
                     if isinstance(params['timeout'], (float, int)):
                         start = time.time()
-
-                        def log_on_timeout():
-                            log('debug',
-                                f'Timeout occurred after {time.time() - start} seconds.')
-                        setattr(chat.chat, 'on_timeout', log_on_timeout)
-
+                        setattr(chat.chat, 'on_timeout', lambda: log('debug', f'运行超时，已耗时 {time.time() - start} 秒。'))
                     if isinstance(params['inactivity_timeout'], (float, int)):
-                        def log_on_inactivity_timeout():
-                            log('debug',
-                                f"Inactivity timeout occurred after {params['inactivity_timeout']} seconds.")
-                        setattr(chat.chat, 'on_inactivity_timeout',
-                                log_on_inactivity_timeout)
+                        setattr(chat.chat, 'on_inactivity_timeout', lambda: log('debug', f"无新消息超时: {params['inactivity_timeout']} 秒。"))
 
                 formatter = ItemFormatter(params['format_file'])
-                chat.format = lambda x: formatter.format(
-                    x, format_name=params['format'])
-
-                if params['output']:
-                    chat.attach_writer(ContinuousWriter(
-                        params['output'],
-                        indent=params['indent'],
-                        sort_keys=params['sort_keys'],
-                        overwrite=params['overwrite'],
-                        lazy_initialise=True
-                    ))
-
+                chat.format = lambda x: formatter.format(x, format_name=params['format'])
                 chat.site = site_object
 
-                log('debug', f'Chat information: {chat.__dict__}')
-                log('info', f'Retrieving chat for "{chat.title}".')
+                # 计算并挂载 live_date；未显式传入 output 时生成默认 JSON 输出文件名
+                resolved_live_date = _resolve_live_date(chat, params.get('live_date'))
+                chat.live_date = resolved_live_date
 
+                if params['overwrite'] is None:
+                    params['overwrite'] = _is_stream_ended(chat)
+
+                if params['output'] is None:
+                    params['output'] = _build_default_output(chat, site_object, resolved_live_date)
+
+                if params['output']:
+                    chat.attach_writer(ContinuousWriter(params['output'], indent=params['indent'], sort_keys=params['sort_keys'], overwrite=params['overwrite'], lazy_initialise=True))
+
+                log('debug', f'Chat information: {chat.__dict__}')
+                log('info', f'Retrieving chat for "{chat.title}". overwrite: {params["overwrite"]}')
                 return chat
 
         parsed = urlparse(url)
         log('debug', str(parsed))
-
-        if parsed.netloc:
-            raise SiteNotSupported(f'Site not supported: {parsed.netloc}')
-        elif not parsed.scheme:  # No scheme, try to correct
-            original_params['url'] = 'https://' + url
-            chat = self.get_chat(**original_params)
-            if chat:
-                return chat
-        else:
-            raise InvalidURL(f'Invalid URL: "{url}"')
+        if parsed.netloc and not auto_completed:
+            raise SiteNotSupported(f'不支持的站点: {parsed.netloc}')
+        raise InvalidURL(f'无效的 URL 或 ID: "{raw_url}"')
 
     def create_session(self, chat_downloader_class, overwrite=False):
+        """创建并缓存站点会话对象"""
         if not issubclass(chat_downloader_class, BaseChatDownloader):
-            raise TypeError(
-                f'Unable to create session, class must extend BaseChatDownloader. Class given: {chat_downloader_class}')
+            raise TypeError(f'类必须继承 BaseChatDownloader: {chat_downloader_class}')
         elif chat_downloader_class == BaseChatDownloader:
-            raise TypeError(
-                'Unable to create session, class may not be BaseChatDownloader.')
+            raise TypeError('不能直接使用 BaseChatDownloader 创建会话。')
 
         session_name = chat_downloader_class.__name__
-        log('debug', f'Created {session_name} session.')
-
+        log('debug', f'创建会话: {session_name}')
         if session_name not in self.sessions or overwrite:
-            self.sessions[session_name] = chat_downloader_class(
-                **self.init_params)
-
+            self.sessions[session_name] = chat_downloader_class(**self.init_params)
         return self.sessions[session_name]
 
     def get_session(self, chat_downloader_class):
+        """获取已缓存的站点会话"""
         return self.sessions.get(chat_downloader_class.__name__)
 
     def close(self):
-        """Close all sessions associated with the object"""
+        """关闭所有站点会话"""
         for session in self.sessions.values():
             session.close()
-
         self.sessions = {}
 
 
 def run(propagate_interrupt=False, **kwargs):
-    """
-    Create a single session and get the chat using the specified parameters.
-    """
-
-    # Set testing mode
+    """创建会话并执行聊天抓取的主入口函数"""
     if kwargs.get('exit_on_debug'):
         set_testing_mode(TestingModes.EXIT_ON_DEBUG)
     elif kwargs.get('pause_on_debug'):
@@ -334,183 +245,104 @@ def run(propagate_interrupt=False, **kwargs):
 
     init_param_names = get_default_args(ChatDownloader.__init__)
     program_param_names = get_default_args(ChatDownloader.get_chat)
-
     update_dict_without_overwrite(kwargs, init_param_names)
     update_dict_without_overwrite(kwargs, program_param_names)
 
-    chat_params = {}
-    init_params = {}
-
-    for arg in kwargs:
-        value = kwargs[arg]
-
-        if arg in program_param_names:
-            chat_params[arg] = value
-        elif arg in init_param_names:
-            init_params[arg] = value
+    chat_params = {k: v for k, v in kwargs.items() if k in program_param_names}
+    init_params = {k: v for k, v in kwargs.items() if k in init_param_names}
 
     downloader = ChatDownloader(**init_params)
+    db_manager = None
+    db_url = chat_params.get('database') or kwargs.get('database')
+    if db_url:
+        try:
+            db_manager = DatabaseManager(db_url)
+        except Exception as e:
+            db_manager = None
+            log('warning', f'数据库连接失败: {e}')
 
-    live_date = chat_params.get("live_date")
-    database = chat_params.get("database")
-    host = "localhost"
-    port = 5432
-    user = "root"
-    password = "root"
-    if live_date is None:
-        live_date = time.strftime('%Y-%m-%d', time.localtime(time.time()))
-    if database is None:
-        database = "yt_live_chat_analyse"
-    # 打开数据库连接
-    try:
-        db = psycopg2.connect(user=user, password=password, host=host, port=port, dbname=database)
-        cursor = db.cursor()
-    except:
-        db = None
-        cursor = None
-        log('warning', '数据库连接失败')
+    progress_active = False
     try:
         chat = downloader.get_chat(**chat_params)
+        live_date = getattr(chat, 'live_date', None) or time.strftime('%Y-%m-%d', time.localtime(time.time()))
+        is_ended = _is_stream_ended(chat)
 
-        if kwargs.get('quiet'):  # Only check if quiet once
-            def callback(item):
-                pass
+        # 打印策略：--noprint 禁止打印；--print 强制打印；否则直播已结束默认不打印，其余默认打印
+        if kwargs.get('noprint'):
+            should_print = False
+        elif kwargs.get('print'):
+            should_print = True
+        elif kwargs.get('quiet'):
+            should_print = False
         else:
-            def callback(item):
-                chat.print_formatted(item)
+            should_print = not is_ended
+
+        # 仅在直播已结束且非静默模式下显示底部进度条
+        show_progress = is_ended and not kwargs.get('quiet')
+        duration = getattr(chat, 'duration', None)
+        has_limit = bool(chat_params.get('end_time') or chat_params.get('max_messages'))
+        msg_count = 0
+        last_time_sec = None
+        start_ts = time.time()
+        last_render = 0.0
+
         for message in chat:
-            if db is not None:
-                insert_db(db, cursor, live_date, message)
-            callback(message)
+            msg_count += 1
+            if message.get('time_in_seconds') is not None:
+                last_time_sec = message.get('time_in_seconds')
+            if db_manager is not None:
+                db_manager.insert_message(live_date, message)
+
+            if should_print:
+                if progress_active:
+                    sys.stderr.write('\r\033[K')
+                    sys.stderr.flush()
+                    progress_active = False
+                chat.print_formatted(message)
+
+            if show_progress:
+                now = time.time()
+                if msg_count == 1 or now - last_render >= 0.1:
+                    sys.stderr.write('\r\033[K' + _render_progress(msg_count, start_ts, last_time_sec, duration))
+                    sys.stderr.flush()
+                    last_render = now
+                    progress_active = True
+
+        if show_progress:
+            # 正常结束且未设置截取上限时展示 100% 完成状态，并换行保留最终进度
+            final_line = _render_progress(msg_count, start_ts, last_time_sec, duration, finished=(not has_limit))
+            sys.stderr.write('\r\033[K' + final_line + '\n')
+            sys.stderr.flush()
+            progress_active = False
 
         log('info', 'Finished retrieving chat messages.')
-
-    except (
-        ChatGeneratorError,
-        ParsingError,
-        TestingException
-    ) as e:  # Errors which may be bugs
-        log('error', f'{e}. Please report this at https://github.com/xenova/chat-downloader/issues/new/choose')
-
-    except ChatDownloaderError as e:  # Expected errors
+    except (ChatGeneratorError, ParsingError, TestingException) as e:
+        if progress_active:
+            sys.stderr.write('\n')
+        log('error', f'{e}. 请反馈至 https://github.com/xenova/chat-downloader/issues/new/choose')
+    except ChatDownloaderError as e:
+        if progress_active:
+            sys.stderr.write('\n')
         log('error', e)
-
     except ConnectionError as e:
-        log(
-            'error', f'Unable to establish a connection. Please check your internet connection. {e}')
-
+        if progress_active:
+            sys.stderr.write('\n')
+        log('error', f'无法建立连接，请检查网络: {e}')
     except RequestException as e:
+        if progress_active:
+            sys.stderr.write('\n')
         log('error', e)
-
     except KeyboardInterrupt as e:
+        if progress_active:
+            sys.stderr.write('\n')
         if propagate_interrupt:
             raise e
-        else:
-            log('error', 'Keyboard Interrupt')
-    else:  # No exceptions raised
+        log('error', '用户中断操作 (Keyboard Interrupt)')
+    else:
         return
-
     finally:
-        if db is not None:
-            # 关闭数据库连接
-            cursor.close()
-            db.close()
+        if db_manager is not None:
+            db_manager.close()
         downloader.close()
 
     return 1
-
-
-def insert_emotes_data(db, cursor, emotes):
-    for emote in emotes:
-        try:
-            emote_id = emote.get("id")
-            images = emote.get("images")
-            image_url = images[0].get("url") if images else ""
-            is_custom = True if emote.get("is_custom_emoji") else False
-            emote_name = emote.get("name", "").replace(":", "")
-
-            # 检查是否已存在
-            cursor.execute("SELECT 1 FROM emotes_data WHERE name = %s", (emote_name,))
-            if cursor.fetchone() is None:
-                insert_sql = """
-                    INSERT INTO emotes_data (emotes_id, images, is_custom_emoji, name)
-                    VALUES (%s, %s, %s, %s)
-                """
-                values = (emote_id, image_url, True if is_custom else False, emote_name)
-                cursor.execute(insert_sql, values)
-        except Exception as e:
-            db.rollback()
-            log('error', f"emote 插入失败: {e}")
-
-
-delete_old = True
-
-
-def insert_db(db, cursor, live_date, message):
-    global delete_old
-    try:
-        author = message.get("author", {})
-        display_name = author.get("display_name")
-        name = author.get("name")
-        author_id = author.get("id")
-        if not name:
-            name = author_id
-        author_images = author.get("images")
-        author_image = author_images[0]["url"] if author_images else None
-
-        message_text = message.get("message")
-        time_in_seconds = message.get("time_in_seconds")
-        time_text = message.get("time_text")
-        timestamp = message.get("timestamp")
-        money = message.get("money")
-        emotes = message.get("emotes")
-        emotes_count = None
-        if emotes:
-            emotes_count = len(emotes)
-            insert_emotes_data(db, cursor, emotes)
-
-        # 金额信息
-        sc_info = None
-        sc_amount = None
-        if money:
-            color = message.get("header_background_colour") or message.get("background_colour") or ""
-            sc_info = money.get("text", "").replace(" ", " ") + " " + color
-            sc_amount = money.get("currency") + " " + str(money.get("amount"))
-
-        # 确定插入的表
-        if time_in_seconds is None:
-            table = "living_chat_data"
-            if delete_old:
-                cursor.execute("DELETE FROM living_chat_data WHERE live_date = %s AND timestamp >= %s", (live_date, timestamp))
-                db.commit()
-                delete_old = False
-        else:
-            table = "live_chat_data"
-
-        sql = f"""
-            INSERT INTO {table} (
-                live_date, author_image, author_name, author_id, message,
-                sc_info, sc_amount, time_in_seconds, time_text,
-                timestamp, emotes_count
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """
-
-        values = (
-            live_date,
-            author_image,
-            (display_name or name).replace("'", "\\'") if (display_name or name) else author_id,
-            author_id,
-            message_text.replace("'", "\\'") if message_text else None,
-            sc_info,
-            sc_amount,
-            time_in_seconds,
-            time_text,
-            timestamp,
-            emotes_count
-        )
-
-        cursor.execute(sql, values)
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        log('error', e)
